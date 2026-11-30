@@ -6167,10 +6167,11 @@ function mergeCore(loc, rem) {
 
 // ---------------------------------------------------------------- Supabase (login + tabela cmci_progress)
 const SB_URL = 'https://wlvhgggnlkobchqtqlcm.supabase.co';      // ex.: https://supabase.seudominio.com.br
-const SB_KEY = 'sb_publishable_QldDXViZ212pqrqZXq-WcQ_6o-ROdoq';             // chave "anon" (pública); nunca a service_role
+const SB_KEY = 'sb_publishable_QldDXViZ212pqrqZXq-WcQ_6o-ROdoq'; 
 const SB_ON = /^https?:\/\//.test(SB_URL) && SB_KEY.length > 20;
 const SB_LS = 'cmci-sb-session';
 const SB = {
+  last: '',
   sess() { try { return JSON.parse(localStorage.getItem(SB_LS)); } catch (e) { return null; } },
   save(s) { try { s ? localStorage.setItem(SB_LS, JSON.stringify(s)) : localStorage.removeItem(SB_LS); } catch (e) {} },
   async auth(path, body) {
@@ -6192,7 +6193,8 @@ const SB = {
   },
   async rest(method, qs, body, extra) {
     const s = await SB.token(); if (!s) throw {code:'not_granted'};
-    const r = await fetch(SB_URL + '/rest/v1/cmci_progress' + qs, {method, headers:Object.assign({'apikey':SB_KEY, 'Authorization':'Bearer ' + s.access_token, 'Content-Type':'application/json'}, extra || {}), body:body ? JSON.stringify(body) : undefined});
+    let r; try { r = await fetch(SB_URL + '/rest/v1/cmci_progress' + qs, {method, headers:Object.assign({'apikey':SB_KEY, 'Authorization':'Bearer ' + s.access_token, 'Content-Type':'application/json'}, extra || {}), body:body ? JSON.stringify(body) : undefined}); } catch (e) { SB.last = 'Rede/CORS: ' + (e && e.message || e); console.error('Supabase rede/CORS', e); try { toast('Sem conexão com o Supabase (rede, CORS ou HTTPS): ' + (e && e.message || e)); } catch (_) {} throw {code:'network'}; }
+    if (!r.ok) { const t = await r.text().catch(() => ''); let m = t; try { const j = JSON.parse(t); m = j.message || j.msg || j.hint || t; } catch (e) {} SB.last = 'HTTP ' + r.status + ': ' + String(m).slice(0, 300); console.error('Supabase ' + r.status, t); try { toast('Supabase ' + r.status + ': ' + String(m).slice(0, 140)); } catch (e) {} }
     if (r.status === 401 || r.status === 403) throw {code:'not_granted'};
     if (!r.ok) throw {code:'http_' + r.status};
     return r.status === 204 ? null : r.json();
@@ -6252,7 +6254,7 @@ function saveBannerHtml() {
   const last = S.core.lastBackup ? fmtDT(S.core.lastBackup) : 'nunca';
   const msg = SYNC.st === 'ro' ? '<b>Seu progresso não está sendo salvo na conta.</b> Esta forma de acesso ao sistema não tem permissão de gravação (por exemplo, quem abre pelo link público só pode ver). Peça ao dono do sistema para compartilhar com você com permissão de edição, ou use a conta dele.'
     : SYNC.st === 'loc' ? '<b>Seu progresso não está sendo salvo na conta.</b> ' + (SB_ON ? 'Entre na sua conta para sincronizar na nuvem.' : 'Não foi possível acessar o armazenamento (sessão desconectada ou aplicativo sem suporte).') + ''
-    : '<b>Falha temporária ao salvar na conta.</b> O sistema está tentando de novo sozinho; não feche a página por alguns segundos.';
+    : '<b>Falha temporária ao salvar na conta.</b> O sistema está tentando de novo sozinho; não feche a página por alguns segundos.' + (SB_ON && SB.last ? '<br><span class="small"><b>Detalhe técnico:</b> ' + String(SB.last).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])) + '</span>' : '');
   return `<div id="savebanner" class="note bad" style="margin-bottom:14px">${msg} Enquanto isso, os dados ficam só neste navegador e podem se perder. <span class="small">Último backup: ${last}.</span><div class="row" style="margin-top:8px"><button class="btn sm pri" data-bk-now>Baixar backup agora</button><a class="btn sm" href="#relatorios">Importar backup</a>${SB_ON && SYNC.st === 'loc' ? '<button class="btn sm pri" data-sb-login>Entrar / criar conta</button>' : ''}${SYNC.st !== 'ok' ? '<button class="btn sm" data-sync-retry>Tentar salvar de novo</button>' : ''}</div></div>`;
 }
 function bindBanner() { $$('[data-sb-login]').forEach(b => b.onclick = () => { SYNC.tries = 0; initSync(true); }); $$('[data-bk-now]').forEach(b => b.onclick = () => { download(`backup-preparacao-cmci-${dayKey(now())}.json`, JSON.stringify(S), 'application/json').then(ok => { if (ok) { S.core.lastBackup = now(); touch('core'); } }); }); $$('[data-sync-retry]').forEach(b => b.onclick = () => { SYNC.tries = 0; if (SYNC.col) { SYNC.st = 'init'; for (const k of ['core', ...Object.keys(S.b)]) DIRTY.add(k); flush(); } else initSync(); }); }
