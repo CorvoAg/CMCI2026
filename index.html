@@ -6164,12 +6164,69 @@ function mergeCore(loc, rem) {
   const tk = new Map(); for (const x of [...po.tarefas, ...pn.tarefas]) tk.set(x.id, x); p.tarefas = [...tk.values()];
   out.plano = p; out.u = Math.max(loc.u || 0, rem.u || 0); return out;
 }
-async function initSync() {
+
+// ---------------------------------------------------------------- Supabase (login + tabela cmci_progress)
+const SB_URL = 'https://wlvhgggnlkobchqtqlcm.supabase.co/rest/v1/';      // ex.: https://supabase.seudominio.com.br
+const SB_KEY = 'sb_publishable_QldDXViZ212pqrqZXq-WcQ_6o-ROdoq';             // chave "anon" (pública); nunca a service_role
+const SB_ON = /^https?:\/\//.test(SB_URL) && SB_KEY.length > 20;
+const SB_LS = 'cmci-sb-session';
+const SB = {
+  sess() { try { return JSON.parse(localStorage.getItem(SB_LS)); } catch (e) { return null; } },
+  save(s) { try { s ? localStorage.setItem(SB_LS, JSON.stringify(s)) : localStorage.removeItem(SB_LS); } catch (e) {} },
+  async auth(path, body) {
+    const r = await fetch(SB_URL + '/auth/v1/' + path, {method:'POST', headers:{'apikey':SB_KEY, 'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw {code:'auth', message:j.error_description || j.msg || j.message || ('Erro ' + r.status)};
+    return j;
+  },
+  keep(j) { if (!j.access_token) return null; const s = {access_token:j.access_token, refresh_token:j.refresh_token, exp:(j.expires_at || (Math.floor(Date.now()/1000) + (j.expires_in || 3600))), uid:j.user && j.user.id}; SB.save(s); return s; },
+  async login(email, pass) { return SB.keep(await SB.auth('token?grant_type=password', {email, password:pass})); },
+  async signup(email, pass) { const j = await SB.auth('signup', {email, password:pass}); const s = SB.keep(j); if (!s) throw {code:'auth', message:'Conta criada. Confirme o e-mail (se exigido) e depois entre.'}; return s; },
+  logout() { SB.save(null); },
+  async token() {
+    let s = SB.sess(); if (!s) return null;
+    if (s.exp - 60 < Date.now()/1000) {
+      try { const n = SB.keep(await SB.auth('token?grant_type=refresh_token', {refresh_token:s.refresh_token})); n.uid = n.uid || s.uid; SB.save(n); s = n; } catch (e) { SB.save(null); return null; }
+    }
+    return s;
+  },
+  async rest(method, qs, body, extra) {
+    const s = await SB.token(); if (!s) throw {code:'not_granted'};
+    const r = await fetch(SB_URL + '/rest/v1/cmci_progress' + qs, {method, headers:Object.assign({'apikey':SB_KEY, 'Authorization':'Bearer ' + s.access_token, 'Content-Type':'application/json'}, extra || {}), body:body ? JSON.stringify(body) : undefined});
+    if (r.status === 401 || r.status === 403) throw {code:'not_granted'};
+    if (!r.ok) throw {code:'http_' + r.status};
+    return r.status === 204 ? null : r.json();
+  },
+  async collection() {
+    const s = await SB.token(); if (!s) return null; const uid = s.uid;
+    return {
+      get: async () => ({docs:(await SB.rest('GET', '?select=k,u,json')).map(x => ({id:x.k, data:() => ({u:Number(x.u), json:x.json})}))}),
+      doc: k => ({set: body => SB.rest('POST', '?on_conflict=user_id,k', {user_id:uid, k, u:body.u || 0, json:body.json}, {'Prefer':'resolution=merge-duplicates,return=minimal'})})
+    };
+  },
+  ask() {
+    return new Promise(res => {
+      const w = document.createElement('div'); w.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:9999;padding:16px';
+      w.innerHTML = '<div class="card" style="max-width:360px;width:100%"><h3>Entrar para salvar na nuvem</h3><p class="small">Seu progresso fica numa área privada da sua conta e sincroniza entre aparelhos.</p><div class="stack"><input id="sbe" type="email" placeholder="E-mail" autocomplete="email" style="padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink)"><input id="sbp" type="password" placeholder="Senha (mín. 6)" autocomplete="current-password" style="padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--ink)"><div id="sbm" class="small" style="color:var(--bad)"></div><button class="btn pri" id="sbl">Entrar</button><button class="btn" id="sbs">Criar conta</button><button class="btn sm" id="sbx">Agora não</button></div></div>';
+      document.body.appendChild(w);
+      const go = async fn => { const m = w.querySelector('#sbm'); m.textContent = ''; try { const s = await fn(w.querySelector('#sbe').value.trim(), w.querySelector('#sbp').value); w.remove(); res(s); } catch (e) { m.textContent = e.message || 'Falha.'; } };
+      w.querySelector('#sbl').onclick = () => go(SB.login); w.querySelector('#sbs').onclick = () => go(SB.signup); w.querySelector('#sbx').onclick = () => { w.remove(); res(null); };
+    });
+  }
+};
+async function initSync(interactive) {
   SYNC.tries++;
   let db = null, user = null;
   try { if (window.claude && claude.use) { [db, user] = await Promise.all([claude.use('db'), claude.use('user')]); } } catch (e) {}
   let id = null; try { id = user ? await user.id() : null; } catch (e) {}
-  if (!db || !id) { SYNC.st = 'loc'; paintSync(); if (SYNC.tries < 3) setTimeout(initSync, 8000 * SYNC.tries); return; }
+  if ((!db || !id) && SB_ON) {
+    try {
+      let col = await SB.collection();
+      if (!col && interactive) { await SB.ask(); col = await SB.collection(); }
+      if (col) { db = {collection: () => col}; id = 'sb'; }
+    } catch (e) {}
+  }
+  if (!db || !id) { SYNC.st = 'loc'; paintSync(); if (!SB_ON && SYNC.tries < 3) setTimeout(initSync, 8000 * SYNC.tries); return; }
   try {
     const col = db.collection('data/users/' + id);
     const snap = await Promise.race([col.get(), new Promise((_, rj) => setTimeout(() => rj({code:'timeout'}), 25000))]);
@@ -6194,11 +6251,11 @@ function saveBannerHtml() {
   if (SYNC.st === 'ok' || SYNC.st === 'init') return '<div id="savebanner"></div>';
   const last = S.core.lastBackup ? fmtDT(S.core.lastBackup) : 'nunca';
   const msg = SYNC.st === 'ro' ? '<b>Seu progresso não está sendo salvo na conta.</b> Esta forma de acesso ao sistema não tem permissão de gravação (por exemplo, quem abre pelo link público só pode ver). Peça ao dono do sistema para compartilhar com você com permissão de edição, ou use a conta dele.'
-    : SYNC.st === 'loc' ? '<b>Seu progresso não está sendo salvo na conta.</b> Não foi possível acessar o armazenamento do Claude (sessão desconectada ou aplicativo sem suporte). Abra o sistema pelo claude.ai, entrando na conta.'
+    : SYNC.st === 'loc' ? '<b>Seu progresso não está sendo salvo na conta.</b> ' + (SB_ON ? 'Entre na sua conta para sincronizar na nuvem.' : 'Não foi possível acessar o armazenamento (sessão desconectada ou aplicativo sem suporte).') + ''
     : '<b>Falha temporária ao salvar na conta.</b> O sistema está tentando de novo sozinho; não feche a página por alguns segundos.';
-  return `<div id="savebanner" class="note bad" style="margin-bottom:14px">${msg} Enquanto isso, os dados ficam só neste navegador e podem se perder. <span class="small">Último backup: ${last}.</span><div class="row" style="margin-top:8px"><button class="btn sm pri" data-bk-now>Baixar backup agora</button><a class="btn sm" href="#relatorios">Importar backup</a>${SYNC.st !== 'ok' ? '<button class="btn sm" data-sync-retry>Tentar salvar de novo</button>' : ''}</div></div>`;
+  return `<div id="savebanner" class="note bad" style="margin-bottom:14px">${msg} Enquanto isso, os dados ficam só neste navegador e podem se perder. <span class="small">Último backup: ${last}.</span><div class="row" style="margin-top:8px"><button class="btn sm pri" data-bk-now>Baixar backup agora</button><a class="btn sm" href="#relatorios">Importar backup</a>${SB_ON && SYNC.st === 'loc' ? '<button class="btn sm pri" data-sb-login>Entrar / criar conta</button>' : ''}${SYNC.st !== 'ok' ? '<button class="btn sm" data-sync-retry>Tentar salvar de novo</button>' : ''}</div></div>`;
 }
-function bindBanner() { $$('[data-bk-now]').forEach(b => b.onclick = () => { download(`backup-preparacao-cmci-${dayKey(now())}.json`, JSON.stringify(S), 'application/json').then(ok => { if (ok) { S.core.lastBackup = now(); touch('core'); } }); }); $$('[data-sync-retry]').forEach(b => b.onclick = () => { SYNC.tries = 0; if (SYNC.col) { SYNC.st = 'init'; for (const k of ['core', ...Object.keys(S.b)]) DIRTY.add(k); flush(); } else initSync(); }); }
+function bindBanner() { $$('[data-sb-login]').forEach(b => b.onclick = () => { SYNC.tries = 0; initSync(true); }); $$('[data-bk-now]').forEach(b => b.onclick = () => { download(`backup-preparacao-cmci-${dayKey(now())}.json`, JSON.stringify(S), 'application/json').then(ok => { if (ok) { S.core.lastBackup = now(); touch('core'); } }); }); $$('[data-sync-retry]').forEach(b => b.onclick = () => { SYNC.tries = 0; if (SYNC.col) { SYNC.st = 'init'; for (const k of ['core', ...Object.keys(S.b)]) DIRTY.add(k); flush(); } else initSync(); }); }
 
 // ---------------------------------------------------------------- estatísticas
 function lastByQ(cargo) { // última resposta por questão (no contexto do cargo)
@@ -7109,7 +7166,7 @@ VIEWS.config = m => {
     <label class="row small"><input type="checkbox" id="cemb" ${P.embaralhar ? 'checked' : ''}> Embaralhar as alternativas também nos treinos e simulados comuns (nas revisões e no caderno de erros elas são sempre embaralhadas)</label>
     <div class="field"><label for="cth">Tema</label><select id="cth"><option value="auto" ${P.tema === 'auto' ? 'selected' : ''}>Seguir o sistema</option><option value="light" ${P.tema === 'light' ? 'selected' : ''}>Claro</option><option value="dark" ${P.tema === 'dark' ? 'selected' : ''}>Escuro</option></select></div>
     <button class="btn pri" id="csave">Salvar</button></div></div>
-   <div class="card"><h3>Como os dados são guardados</h3><p class="small">Cada resposta, simulado, discursiva e marcação é gravada na hora em duas camadas:</p><ol class="small"><li><b>Na sua conta do Claude</b>, em uma área privada deste artifact que só você acessa. Ela preserva o progresso entre dispositivos e quando você fecha a página.</li><li><b>Neste navegador</b>, como cópia local, para o sistema abrir na hora e funcionar mesmo sem conexão com a conta.</li></ol><p class="small">Status atual: <span id="sync2"></span></p><p class="small"><b>Importante:</b> só grava na conta quem abre o sistema com permissão de edição (o dono ou alguém com quem ele compartilhou para editar). Quem abre pelo link público só consegue ver. Nesse caso, o sistema mostra um aviso vermelho no topo e guarda tudo só no navegador: baixe o backup ao fim de cada dia.</p><p class="small">Os dados ficam organizados por semana (respostas, simulados e discursivas) e em um registro central (perfil, caderno de erros e marcações). Assim cada parte cabe no limite de armazenamento.</p>
+   <div class="card"><h3>Como os dados são guardados</h3><p class="small">Cada resposta, simulado, discursiva e marcação é gravada na hora em duas camadas:</p><ol class="small"><li><b>Na sua conta</b> (Claude ou Supabase), em uma área privada que só você acessa. Ela preserva o progresso entre dispositivos e quando você fecha a página.</li><li><b>Neste navegador</b>, como cópia local, para o sistema abrir na hora e funcionar mesmo sem conexão com a conta.</li></ol><p class="small">Status atual: <span id="sync2"></span></p><p class="small"><b>Importante:</b> só grava na conta quem abre o sistema com permissão de edição (o dono ou alguém com quem ele compartilhou para editar). Quem abre pelo link público só consegue ver. Nesse caso, o sistema mostra um aviso vermelho no topo e guarda tudo só no navegador: baixe o backup ao fim de cada dia.</p><p class="small">Os dados ficam organizados por semana (respostas, simulados e discursivas) e em um registro central (perfil, caderno de erros e marcações). Assim cada parte cabe no limite de armazenamento.</p>
     <div class="hr"></div><h3>Apagar dados</h3><p class="small">Remove todo o histórico deste navegador. A cópia na conta é substituída na próxima sincronização. Exporte um backup antes.</p><button class="btn danger" id="creset">Apagar todo o progresso</button></div></div>`;
   $('#sync2', m).textContent = syncLabel()[1];
   $('#csave', m).onclick = () => { P.nome = $('#cn', m).value.trim(); P.foco = $('#cf', m).value; P.tempoSim = Math.max(30, Math.min(300, +$('#ct', m).value || 240)); P.metaDiaria = Math.max(5, +$('#cm', m).value || 20); P.charsLinha = Math.max(50, Math.min(110, +$('#cl', m).value || 75)); P.tema = $('#cth', m).value; P.embaralhar = $('#cemb', m).checked; touch('core'); applyTheme(); toast('Configurações salvas.'); };
